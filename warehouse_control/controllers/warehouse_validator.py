@@ -132,15 +132,23 @@ class WarehouseAccessValidator:
         return self.allowed_target_warehouses
     
     def _is_universally_accessible_warehouse(self, warehouse):
-        """
-        Check if warehouse is universally accessible by naming pattern
-        
-        Warehouses starting with "SUB - " or "Direct Delivery" are accessible by all users
-        """
-        if not warehouse:
-            return False
-        
-        return warehouse.startswith("SUB - ") or warehouse.startswith("Direct Delivery")
+	    """
+	    Check if warehouse is universally accessible by naming pattern
+	    
+	    Warehouses starting with "SUB - " or "Direct Delivery" (case-insensitive) are accessible by all users
+	    
+	    Supports:
+	    - "SUB - ABC" or "sub - abc" or "Sub - ABC"
+	    - "Direct Delivery - XYZ" or "DIRECT DELIVERY - XYZ" or "direct delivery - xyz"
+	    """
+	    if not warehouse:
+	        return False
+	    
+	    # Convert to uppercase for case-insensitive comparison
+	    warehouse_upper = warehouse.upper()
+	    
+	    # Check if starts with "SUB - " or "DIRECT DELIVERY" (case-insensitive)
+	    return warehouse_upper.startswith("SUB - ") or warehouse_upper.startswith("DIRECT DELIVERY")
     
     def validate_warehouse(self, warehouse, warehouse_type, row_idx=None, doc_name=None, skip_naming_check=False):
         """
