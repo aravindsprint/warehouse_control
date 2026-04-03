@@ -21,8 +21,6 @@ def validate_warehouse_access(doc, method=None):
             # Robust check - handle 0, "0", None, False
             if not enabled or enabled == 0 or enabled == "0":
                 # App is disabled - skip validation entirely
-                frappe.msgprint("Warehouse Control validation bypassed (app is disabled)", 
-                    indicator='blue', alert=True)
                 return
     except Exception as e:
         # If settings don't exist or error occurs, continue with validation for safety
@@ -64,7 +62,13 @@ class WarehouseAccessValidator:
     - Users can only SOURCE stock from their own building's warehouses + subcontractor warehouses
     - Users can TARGET stock to their own building's warehouses + ALL In Transit warehouses + subcontractor warehouses
     - Subcontractor warehouses are accessible by all users (both SOURCE and TARGET)
+    - Warehouses starting with "SUB - " or "Direct Delivery" are universally accessible
     - Privileged roles (System Manager, Stock Manager) bypass all restrictions
+    
+    Special Rules for "Send to Subcontractor":
+    - Allow: "Direct Delivery%" → "SUB - %"
+    - Block: "SUB - %" → "SUB - %" (no subcontractor-to-subcontractor)
+    - Block: "Direct Delivery%" → "Direct Delivery%" (no direct delivery-to-direct delivery)
     """
     
     def __init__(self, user):
@@ -127,7 +131,18 @@ class WarehouseAccessValidator:
         """Get set of warehouses user can use as TARGET"""
         return self.allowed_target_warehouses
     
-    def validate_warehouse(self, warehouse, warehouse_type, row_idx=None, doc_name=None):
+    def _is_universally_accessible_warehouse(self, warehouse):
+        """
+        Check if warehouse is universally accessible by naming pattern
+        
+        Warehouses starting with "SUB - " or "Direct Delivery" are accessible by all users
+        """
+        if not warehouse:
+            return False
+        
+        return warehouse.startswith("SUB - ") or warehouse.startswith("Direct Delivery")
+    
+    def validate_warehouse(self, warehouse, warehouse_type, row_idx=None, doc_name=None, skip_naming_check=False):
         """
         Validate a single warehouse
         
@@ -136,6 +151,7 @@ class WarehouseAccessValidator:
             warehouse_type: Either 'source' or 'target'
             row_idx: Row number in child table (for error messages)
             doc_name: Document name (for error messages)
+            skip_naming_check: If True, skip universal warehouse naming check (used for special validations)
         """
         if not warehouse:
             return  # Empty warehouse is handled by mandatory field validation
@@ -145,6 +161,11 @@ class WarehouseAccessValidator:
                 "You do not have a building assigned. "
                 "Please contact your System Manager to assign you to a building."
             ))
+        
+        # Check if warehouse is universally accessible by naming pattern (unless explicitly skipped)
+        if not skip_naming_check and self._is_universally_accessible_warehouse(warehouse):
+            # Warehouse starts with "SUB - " or "Direct Delivery" - allow access
+            return
         
         # Determine which set of allowed warehouses to check
         if warehouse_type == 'source':
@@ -196,6 +217,54 @@ class WarehouseAccessValidator:
                     (f" and {len(allowed_warehouses) - 5} more" if len(allowed_warehouses) > 5 else "")
             ))
     
+    def _validate_send_to_subcontractor_naming(self, source_warehouse, target_warehouse, row_idx):
+        """
+        Special validation for "Send to Subcontractor" warehouse naming patterns
+        
+        Rules:
+        1. ✅ Allow: "Direct Delivery%" → "SUB - %"
+        2. ❌ Block: "SUB - %" → "SUB - %" (no subcontractor-to-subcontractor)
+        3. ❌ Block: "Direct Delivery%" → "Direct Delivery%" (no direct delivery-to-direct delivery)
+        """
+        if not source_warehouse or not target_warehouse:
+            return
+        
+        source_is_direct_delivery = source_warehouse.startswith("Direct Delivery")
+        source_is_sub = source_warehouse.startswith("SUB - ")
+        target_is_direct_delivery = target_warehouse.startswith("Direct Delivery")
+        target_is_sub = target_warehouse.startswith("SUB - ")
+        
+        # Rule 1: Block SUB → SUB transfers
+        if source_is_sub and target_is_sub:
+            frappe.throw(_(
+                "Row #{row_idx}: Subcontractor-to-Subcontractor transfers are not allowed.<br><br>"
+                "Source: <b>{source}</b><br>"
+                "Target: <b>{target}</b><br><br>"
+                "You cannot transfer stock from one subcontractor warehouse to another subcontractor warehouse."
+            ).format(
+                row_idx=row_idx,
+                source=source_warehouse,
+                target=target_warehouse
+            ))
+        
+        # Rule 2: Block Direct Delivery → Direct Delivery transfers
+        if source_is_direct_delivery and target_is_direct_delivery:
+            frappe.throw(_(
+                "Row #{row_idx}: Direct Delivery-to-Direct Delivery transfers are not allowed.<br><br>"
+                "Source: <b>{source}</b><br>"
+                "Target: <b>{target}</b><br><br>"
+                "You cannot transfer stock from one Direct Delivery warehouse to another Direct Delivery warehouse."
+            ).format(
+                row_idx=row_idx,
+                source=source_warehouse,
+                target=target_warehouse
+            ))
+        
+        # Rule 3: Allow Direct Delivery → SUB (this is the intended flow)
+        if source_is_direct_delivery and target_is_sub:
+            # This is allowed - no error
+            pass
+    
     def validate_document(self, doc):
         """
         Validate warehouse access for a document
@@ -221,12 +290,31 @@ class WarehouseAccessValidator:
             self._validate_material_request(doc)
     
     def _validate_stock_entry(self, doc):
-        """Validate Stock Entry - has both source and target warehouses"""
-        # Special handling for "Send to Subcontractor" - only validate source
+        """
+        Validate Stock Entry - has both source and target warehouses
+        
+        Special handling for "Send to Subcontractor":
+        - Validates naming patterns (Direct Delivery/SUB restrictions)
+        - Then validates normal warehouse access
+        """
+        # Special handling for "Send to Subcontractor"
         if doc.purpose == "Send to Subcontractor":
             for idx, item in enumerate(doc.items, start=1):
+                # First, validate naming patterns for Send to Subcontractor
+                if item.s_warehouse and item.t_warehouse:
+                    self._validate_send_to_subcontractor_naming(
+                        item.s_warehouse, 
+                        item.t_warehouse, 
+                        idx
+                    )
+                
+                # Then validate normal warehouse access (source only for this purpose)
                 if item.s_warehouse:
                     self.validate_warehouse(item.s_warehouse, 'source', idx, doc.name)
+                
+                # Also validate target warehouse access
+                if item.t_warehouse:
+                    self.validate_warehouse(item.t_warehouse, 'target', idx, doc.name)
             return
         
         # Regular Stock Entry - validate both source and target
@@ -237,43 +325,84 @@ class WarehouseAccessValidator:
                 self.validate_warehouse(item.t_warehouse, 'target', idx, doc.name)
     
     def _validate_purchase_receipt(self, doc):
-        """Validate Purchase Receipt - warehouse is TARGET (receiving stock)"""
+        """
+        Validate Purchase Receipt
+        - Regular: warehouse is TARGET (receiving stock from supplier)
+        - Return: warehouse is SOURCE (sending stock back to supplier)
+        
+        Special: Warehouses starting with "SUB - " or "Direct Delivery" are universally accessible
+        """
+        is_return = getattr(doc, 'is_return', 0)
+        warehouse_type = 'source' if is_return else 'target'
+        
         for idx, item in enumerate(doc.items, start=1):
             if item.warehouse:
-                self.validate_warehouse(item.warehouse, 'target', idx, doc.name)
+                # Naming pattern check is done inside validate_warehouse
+                self.validate_warehouse(item.warehouse, warehouse_type, idx, doc.name)
             if item.rejected_warehouse:
-                self.validate_warehouse(item.rejected_warehouse, 'target', idx, doc.name)
+                # Naming pattern check is done inside validate_warehouse
+                self.validate_warehouse(item.rejected_warehouse, warehouse_type, idx, doc.name)
     
     def _validate_purchase_invoice(self, doc):
-        """Validate Purchase Invoice - warehouse is TARGET (if update_stock is enabled)"""
+        """
+        Validate Purchase Invoice
+        - Regular: warehouse is TARGET (if update_stock is enabled)
+        - Return: warehouse is SOURCE (sending stock back to supplier)
+        """
         if not doc.update_stock:
             return  # No stock impact, skip validation
         
+        is_return = getattr(doc, 'is_return', 0)
+        warehouse_type = 'source' if is_return else 'target'
+        
         for idx, item in enumerate(doc.items, start=1):
             if item.warehouse:
-                self.validate_warehouse(item.warehouse, 'target', idx, doc.name)
+                self.validate_warehouse(item.warehouse, warehouse_type, idx, doc.name)
     
     def _validate_sales_invoice(self, doc):
-        """Validate Sales Invoice - warehouse is SOURCE (if update_stock is enabled)"""
+        """
+        Validate Sales Invoice
+        - Regular: warehouse is SOURCE (if update_stock is enabled)
+        - Return: warehouse is TARGET (receiving stock back from customer)
+        """
         if not doc.update_stock:
             return  # No stock impact, skip validation
         
+        is_return = getattr(doc, 'is_return', 0)
+        warehouse_type = 'target' if is_return else 'source'
+        
         for idx, item in enumerate(doc.items, start=1):
             if item.warehouse:
-                self.validate_warehouse(item.warehouse, 'source', idx, doc.name)
+                self.validate_warehouse(item.warehouse, warehouse_type, idx, doc.name)
     
     def _validate_delivery_note(self, doc):
-        """Validate Delivery Note - warehouse is SOURCE (issuing stock)"""
+        """
+        Validate Delivery Note
+        - Regular: warehouse is SOURCE (issuing stock to customer)
+        - Return: warehouse is TARGET (receiving stock back from customer)
+        """
+        is_return = getattr(doc, 'is_return', 0)
+        warehouse_type = 'target' if is_return else 'source'
+        
         for idx, item in enumerate(doc.items, start=1):
             if item.warehouse:
-                self.validate_warehouse(item.warehouse, 'source', idx, doc.name)
+                self.validate_warehouse(item.warehouse, warehouse_type, idx, doc.name)
     
     def _validate_subcontracting_receipt(self, doc):
-        """Validate Subcontracting Receipt - warehouse is TARGET, reserve_warehouse is SOURCE"""
+        """
+        Validate Subcontracting Receipt
+        - warehouse is TARGET (receiving finished goods)
+        - rejected_warehouse is TARGET
+        - reserve_warehouse is SOURCE (for supplied items)
+        
+        Special: Warehouses starting with "SUB - " or "Direct Delivery" are universally accessible
+        """
         for idx, item in enumerate(doc.items, start=1):
             if item.warehouse:
+                # Naming pattern check is done inside validate_warehouse
                 self.validate_warehouse(item.warehouse, 'target', idx, doc.name)
             if item.rejected_warehouse:
+                # Naming pattern check is done inside validate_warehouse
                 self.validate_warehouse(item.rejected_warehouse, 'target', idx, doc.name)
         
         # Validate supplied items (reserve warehouse is SOURCE)
