@@ -69,6 +69,12 @@ class WarehouseAccessValidator:
     - Allow: "Direct Delivery%" → "SUB - %"
     - Block: "SUB - %" → "SUB - %" (no subcontractor-to-subcontractor)
     - Block: "Direct Delivery%" → "Direct Delivery%" (no direct delivery-to-direct delivery)
+
+    Special Rules for "Material Transfer" involving SUB - * / DIRECT DELIVERY warehouses:
+    - Allow: "SUB - %" or "DIRECT DELIVERY%" → own building warehouse (return flow)
+    - Block: "SUB - %" → "SUB - %"
+    - Block: "DIRECT DELIVERY%" → "DIRECT DELIVERY%"
+    - Block: "SUB - %" → "DIRECT DELIVERY%" (reverse flow)
     """
     
     def __init__(self, user):
@@ -132,23 +138,23 @@ class WarehouseAccessValidator:
         return self.allowed_target_warehouses
     
     def _is_universally_accessible_warehouse(self, warehouse):
-	    """
-	    Check if warehouse is universally accessible by naming pattern
-	    
-	    Warehouses starting with "SUB - " or "Direct Delivery" (case-insensitive) are accessible by all users
-	    
-	    Supports:
-	    - "SUB - ABC" or "sub - abc" or "Sub - ABC"
-	    - "Direct Delivery - XYZ" or "DIRECT DELIVERY - XYZ" or "direct delivery - xyz"
-	    """
-	    if not warehouse:
-	        return False
-	    
-	    # Convert to uppercase for case-insensitive comparison
-	    warehouse_upper = warehouse.upper()
-	    
-	    # Check if starts with "SUB - " or "DIRECT DELIVERY" (case-insensitive)
-	    return warehouse_upper.startswith("SUB - ") or warehouse_upper.startswith("DIRECT DELIVERY")
+        """
+        Check if warehouse is universally accessible by naming pattern
+        
+        Warehouses starting with "SUB - " or "Direct Delivery" (case-insensitive) are accessible by all users
+        
+        Supports:
+        - "SUB - ABC" or "sub - abc" or "Sub - ABC"
+        - "Direct Delivery - XYZ" or "DIRECT DELIVERY - XYZ" or "direct delivery - xyz"
+        """
+        if not warehouse:
+            return False
+        
+        # Convert to uppercase for case-insensitive comparison
+        warehouse_upper = warehouse.upper()
+        
+        # Check if starts with "SUB - " or "DIRECT DELIVERY" (case-insensitive)
+        return warehouse_upper.startswith("SUB - ") or warehouse_upper.startswith("DIRECT DELIVERY")
     
     def validate_warehouse(self, warehouse, warehouse_type, row_idx=None, doc_name=None, skip_naming_check=False):
         """
@@ -237,10 +243,10 @@ class WarehouseAccessValidator:
         if not source_warehouse or not target_warehouse:
             return
         
-        source_is_direct_delivery = source_warehouse.startswith("Direct Delivery")
-        source_is_sub = source_warehouse.startswith("SUB - ")
-        target_is_direct_delivery = target_warehouse.startswith("Direct Delivery")
-        target_is_sub = target_warehouse.startswith("SUB - ")
+        source_is_direct_delivery = source_warehouse.upper().startswith("DIRECT DELIVERY")
+        source_is_sub = source_warehouse.upper().startswith("SUB - ")
+        target_is_direct_delivery = target_warehouse.upper().startswith("DIRECT DELIVERY")
+        target_is_sub = target_warehouse.upper().startswith("SUB - ")
         
         # Rule 1: Block SUB → SUB transfers
         if source_is_sub and target_is_sub:
@@ -272,7 +278,64 @@ class WarehouseAccessValidator:
         if source_is_direct_delivery and target_is_sub:
             # This is allowed - no error
             pass
-    
+
+    def _validate_material_transfer_naming(self, source_warehouse, target_warehouse, row_idx):
+        """
+        Special validation for "Material Transfer" when either warehouse is a
+        SUB - * or DIRECT DELIVERY * warehouse.
+
+        Called only when at least one side matches the universal naming pattern,
+        so the normal naming bypass is intentionally skipped for this purpose.
+
+        Rules:
+        1. ✅ Allow: "SUB - %" or "DIRECT DELIVERY%" → own building warehouse (return flow)
+        2. ❌ Block: "SUB - %" → "SUB - %"
+        3. ❌ Block: "DIRECT DELIVERY%" → "DIRECT DELIVERY%"
+        4. ❌ Block: "SUB - %" → "DIRECT DELIVERY%" (reverse flow — use Send to Subcontractor instead)
+        """
+        if not source_warehouse or not target_warehouse:
+            return
+
+        source_upper = source_warehouse.upper()
+        target_upper = target_warehouse.upper()
+
+        source_is_sub = source_upper.startswith("SUB - ")
+        source_is_dd  = source_upper.startswith("DIRECT DELIVERY")
+        target_is_sub = target_upper.startswith("SUB - ")
+        target_is_dd  = target_upper.startswith("DIRECT DELIVERY")
+
+        # Rule 2: Block SUB → SUB
+        if source_is_sub and target_is_sub:
+            frappe.throw(_(
+                "Row #{row_idx}: Subcontractor-to-Subcontractor transfers are not allowed "
+                "in Material Transfer.<br><br>"
+                "Source: <b>{source}</b><br>"
+                "Target: <b>{target}</b>"
+            ).format(row_idx=row_idx, source=source_warehouse, target=target_warehouse))
+
+        # Rule 3: Block DIRECT DELIVERY → DIRECT DELIVERY
+        if source_is_dd and target_is_dd:
+            frappe.throw(_(
+                "Row #{row_idx}: Direct Delivery-to-Direct Delivery transfers are not allowed "
+                "in Material Transfer.<br><br>"
+                "Source: <b>{source}</b><br>"
+                "Target: <b>{target}</b>"
+            ).format(row_idx=row_idx, source=source_warehouse, target=target_warehouse))
+
+        # Rule 4: Block SUB → DIRECT DELIVERY (reverse flow)
+        if source_is_sub and target_is_dd:
+            frappe.throw(_(
+                "Row #{row_idx}: Transferring from a Subcontractor warehouse to a Direct Delivery "
+                "warehouse is not allowed in Material Transfer.<br><br>"
+                "Source: <b>{source}</b><br>"
+                "Target: <b>{target}</b><br><br>"
+                "To send stock to a subcontractor, use <b>Send to Subcontractor</b> purpose instead."
+            ).format(row_idx=row_idx, source=source_warehouse, target=target_warehouse))
+
+        # Rule 1: Allow SUB/DD → own building warehouse — no error, falls through to
+        # the normal validate_warehouse() call in _validate_stock_entry() which will
+        # confirm the target is actually in the user's building.
+
     def validate_document(self, doc):
         """
         Validate warehouse access for a document
@@ -304,6 +367,13 @@ class WarehouseAccessValidator:
         Special handling for "Send to Subcontractor":
         - Validates naming patterns (Direct Delivery/SUB restrictions)
         - Then validates normal warehouse access
+
+        Special handling for "Material Transfer":
+        - When either warehouse is SUB - * or DIRECT DELIVERY *, the naming
+          bypass is skipped and _validate_material_transfer_naming() is called
+          first to enforce the allowed/blocked combinations.
+        - The target must still resolve to the user's own building warehouse
+          (validated via skip_naming_check=True).
         """
         # Special handling for "Send to Subcontractor"
         if doc.purpose == "Send to Subcontractor":
@@ -324,8 +394,45 @@ class WarehouseAccessValidator:
                 if item.t_warehouse:
                     self.validate_warehouse(item.t_warehouse, 'target', idx, doc.name)
             return
+
+        # Special handling for "Material Transfer"
+        if doc.purpose == "Material Transfer":
+            for idx, item in enumerate(doc.items, start=1):
+                s_wh = item.s_warehouse
+                t_wh = item.t_warehouse
+
+                s_is_special = self._is_universally_accessible_warehouse(s_wh)
+                t_is_special = self._is_universally_accessible_warehouse(t_wh)
+
+                if s_is_special or t_is_special:
+                    # At least one side is SUB - * or DIRECT DELIVERY *
+                    # Run the naming-pattern block rules first
+                    if s_wh and t_wh:
+                        self._validate_material_transfer_naming(s_wh, t_wh, idx)
+
+                    # Source: if it is a special warehouse, validate with skip_naming_check
+                    # so the building/category check is enforced (not bypassed)
+                    if s_wh:
+                        self.validate_warehouse(
+                            s_wh, 'source', idx, doc.name,
+                            skip_naming_check=s_is_special
+                        )
+
+                    # Target: same — skip naming bypass so building check runs
+                    if t_wh:
+                        self.validate_warehouse(
+                            t_wh, 'target', idx, doc.name,
+                            skip_naming_check=t_is_special
+                        )
+                else:
+                    # Neither side is a special warehouse — normal validation
+                    if s_wh:
+                        self.validate_warehouse(s_wh, 'source', idx, doc.name)
+                    if t_wh:
+                        self.validate_warehouse(t_wh, 'target', idx, doc.name)
+            return
         
-        # Regular Stock Entry - validate both source and target
+        # All other Stock Entry purposes — validate both source and target normally
         for idx, item in enumerate(doc.items, start=1):
             if item.s_warehouse:
                 self.validate_warehouse(item.s_warehouse, 'source', idx, doc.name)
