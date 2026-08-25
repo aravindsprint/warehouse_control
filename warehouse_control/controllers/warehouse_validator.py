@@ -231,6 +231,90 @@ class WarehouseAccessValidator:
                     (f" and {len(allowed_warehouses) - 5} more" if len(allowed_warehouses) > 5 else "")
             ))
     
+    def _get_warehouse_category(self, warehouse):
+        """Get warehouse_category for a warehouse, with per-instance caching."""
+        if not hasattr(self, '_warehouse_category_cache'):
+            self._warehouse_category_cache = {}
+
+        if warehouse not in self._warehouse_category_cache:
+            self._warehouse_category_cache[warehouse] = frappe.db.get_value(
+                "Warehouse", warehouse, "warehouse_category"
+            )
+
+        return self._warehouse_category_cache[warehouse]
+
+    def _validate_no_in_transit_to_in_transit(self, source_warehouse, target_warehouse, row_idx):
+        """
+        Hard rule: an In Transit warehouse can never be the source AND target of the
+        same transfer at once, regardless of which buildings the two warehouses
+        belong to and regardless of Stock Entry purpose.
+
+        This is checked before any purpose-specific or building-based logic, because
+        without it an In Transit warehouse that happens to sit in the user's own
+        assigned building is treated as a normal own-building warehouse (allowed as
+        both SOURCE and TARGET) and slips through even though the other side is also
+        In Transit.
+        """
+        if not source_warehouse or not target_warehouse:
+            return
+
+        source_category = self._get_warehouse_category(source_warehouse)
+        target_category = self._get_warehouse_category(target_warehouse)
+
+        if source_category == "In Transit" and target_category == "In Transit":
+            frappe.throw(_(
+                "Row #{row_idx}: In-Transit warehouse to In-Transit warehouse transfers "
+                "are not allowed.<br><br>"
+                "Source: <b>{source}</b> (In Transit)<br>"
+                "Target: <b>{target}</b> (In Transit)<br><br>"
+                "Stock must be received into a non-transit warehouse before it can be "
+                "moved onward."
+            ).format(row_idx=row_idx, source=source_warehouse, target=target_warehouse))
+
+    def _validate_no_subcontractor_pattern_to_same_pattern(self, source_warehouse, target_warehouse, row_idx):
+        """
+        Hard rule, purpose-agnostic: SUB - * and DIRECT DELIVERY * warehouses are
+        "Subcontractor" category, which means the building-vs-category logic in
+        _calculate_allowed_warehouses() adds them to BOTH allowed_source_warehouses
+        and allowed_target_warehouses for every user, regardless of which building
+        they belong to. That's what makes them universally accessible for legitimate
+        subcontractor flows — but it also means a same-pattern transfer (SUB -> SUB,
+        or DIRECT DELIVERY -> DIRECT DELIVERY) would pass plain validate_warehouse()
+        checks with no purpose-specific handling in the way.
+
+        This mirrors _validate_no_in_transit_to_in_transit(): it runs before any
+        purpose branching so it can't be skipped just because the Stock Entry uses a
+        purpose other than "Send to Subcontractor" or "Material Transfer".
+        """
+        if not source_warehouse or not target_warehouse:
+            return
+
+        source_upper = source_warehouse.upper()
+        target_upper = target_warehouse.upper()
+
+        source_is_dd = source_upper.startswith("DIRECT DELIVERY")
+        source_is_sub = source_upper.startswith("SUB - ")
+        target_is_dd = target_upper.startswith("DIRECT DELIVERY")
+        target_is_sub = target_upper.startswith("SUB - ")
+
+        if source_is_sub and target_is_sub:
+            frappe.throw(_(
+                "Row #{row_idx}: Subcontractor-to-Subcontractor transfers are not allowed.<br><br>"
+                "Source: <b>{source}</b><br>"
+                "Target: <b>{target}</b><br><br>"
+                "You cannot transfer stock from one subcontractor warehouse to another "
+                "subcontractor warehouse."
+            ).format(row_idx=row_idx, source=source_warehouse, target=target_warehouse))
+
+        if source_is_dd and target_is_dd:
+            frappe.throw(_(
+                "Row #{row_idx}: Direct Delivery-to-Direct Delivery transfers are not allowed.<br><br>"
+                "Source: <b>{source}</b><br>"
+                "Target: <b>{target}</b><br><br>"
+                "You cannot transfer stock from one Direct Delivery warehouse to another "
+                "Direct Delivery warehouse."
+            ).format(row_idx=row_idx, source=source_warehouse, target=target_warehouse))
+
     def _validate_send_to_subcontractor_naming(self, source_warehouse, target_warehouse, row_idx):
         """
         Special validation for "Send to Subcontractor" warehouse naming patterns
@@ -375,6 +459,16 @@ class WarehouseAccessValidator:
         - The target must still resolve to the user's own building warehouse
           (validated via skip_naming_check=True).
         """
+        # Hard rules, applies to every purpose — run before purpose-specific branches
+        # below so building-based or naming-based allowances can't accidentally let
+        # these through:
+        #   - In Transit -> In Transit is never allowed
+        #   - SUB -> SUB / DIRECT DELIVERY -> DIRECT DELIVERY is never allowed
+        for idx, item in enumerate(doc.items, start=1):
+            if item.s_warehouse and item.t_warehouse:
+                self._validate_no_in_transit_to_in_transit(item.s_warehouse, item.t_warehouse, idx)
+                self._validate_no_subcontractor_pattern_to_same_pattern(item.s_warehouse, item.t_warehouse, idx)
+
         # Special handling for "Send to Subcontractor"
         if doc.purpose == "Send to Subcontractor":
             for idx, item in enumerate(doc.items, start=1):
