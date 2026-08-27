@@ -80,62 +80,65 @@ class WarehouseAccessValidator:
     def __init__(self, user):
         self.user = user
         self.user_building = None
-        self.allowed_source_warehouses = set()
-        self.allowed_target_warehouses = set()
+        # Per-instance cache of {warehouse_name: {"building": ..., "warehouse_category": ...}}
+        # Populated lazily, one row per *distinct* warehouse actually referenced by the
+        # document being validated - never a full-table scan. See _get_warehouse_info().
+        self._warehouse_info_cache = {}
         self._load_user_permissions()
     
     def _load_user_permissions(self):
-        """Load user's building and calculate allowed warehouses"""
-        # Get user's assigned building
+        """Load user's assigned building. No warehouse data is fetched here -
+        warehouses are looked up on demand, one at a time, only for the specific
+        warehouses referenced by the document being validated (see
+        _get_warehouse_info / validate_warehouse). Fetching and iterating over
+        every Warehouse record here was the cause of severe save-time slowdowns
+        on sites with thousands of warehouses."""
         self.user_building = frappe.db.get_value("User", self.user, "assigned_building")
-        
-        if not self.user_building:
-            # User has no building assigned - no warehouse access
-            return
-        
-        # Calculate allowed warehouses
-        self._calculate_allowed_warehouses()
-    
-    def _calculate_allowed_warehouses(self):
-        """Calculate which warehouses user can access as SOURCE and TARGET"""
-        if not self.user_building:
-            return
-        
-        # Get all warehouses
-        all_warehouses = frappe.get_all("Warehouse", 
-            fields=["name", "building", "warehouse_category"],
-            filters={"disabled": 0})
-        
-        for wh in all_warehouses:
-            warehouse_name = wh.name
-            warehouse_building = wh.building
-            warehouse_category = wh.warehouse_category
-            
-            # Subcontractor warehouses - accessible by everyone (SOURCE and TARGET)
-            if warehouse_category == "Subcontractor":
-                self.allowed_source_warehouses.add(warehouse_name)
-                self.allowed_target_warehouses.add(warehouse_name)
-                continue
-            
-            # Own building's warehouses - accessible as both SOURCE and TARGET
-            if warehouse_building == self.user_building:
-                self.allowed_source_warehouses.add(warehouse_name)
-                self.allowed_target_warehouses.add(warehouse_name)
-                continue
-            
-            # In Transit warehouses from OTHER buildings
-            # Can ONLY be used as TARGET (not SOURCE)
-            if warehouse_category == "In Transit":
-                self.allowed_target_warehouses.add(warehouse_name)
-                # Explicitly NOT added to source warehouses
-    
-    def _get_allowed_source_warehouses(self):
-        """Get set of warehouses user can use as SOURCE"""
-        return self.allowed_source_warehouses
-    
-    def _get_allowed_target_warehouses(self):
-        """Get set of warehouses user can use as TARGET"""
-        return self.allowed_target_warehouses
+
+    def _get_warehouse_info(self, warehouse):
+        """Get {"building": ..., "warehouse_category": ...} for a single warehouse,
+        with per-instance caching so the same warehouse is never queried twice
+        during one document's validation."""
+        if not warehouse:
+            return {"building": None, "warehouse_category": None}
+
+        if warehouse not in self._warehouse_info_cache:
+            info = frappe.db.get_value(
+                "Warehouse", warehouse, ["building", "warehouse_category"], as_dict=True
+            ) or {}
+            self._warehouse_info_cache[warehouse] = {
+                "building": info.get("building"),
+                "warehouse_category": info.get("warehouse_category"),
+            }
+
+        return self._warehouse_info_cache[warehouse]
+
+    def _is_warehouse_allowed(self, warehouse, warehouse_type):
+        """
+        Decide, for a single warehouse, whether the current user may use it as the
+        given warehouse_type ('source' or 'target') - without ever loading the full
+        Warehouse table. Mirrors the business rules previously encoded via the
+        allowed_source_warehouses / allowed_target_warehouses sets:
+
+        - Subcontractor category -> allowed as both SOURCE and TARGET
+        - Warehouse's own building matches the user's building -> allowed as both
+        - In Transit category from another building -> allowed as TARGET only
+        - Anything else -> not allowed
+        """
+        info = self._get_warehouse_info(warehouse)
+        wh_building = info.get("building")
+        wh_category = info.get("warehouse_category")
+
+        if wh_category == "Subcontractor":
+            return True
+
+        if wh_building == self.user_building:
+            return True
+
+        if wh_category == "In Transit" and warehouse_type == "target":
+            return True
+
+        return False
     
     def _is_universally_accessible_warehouse(self, warehouse):
         """
@@ -181,20 +184,14 @@ class WarehouseAccessValidator:
             # Warehouse starts with "SUB - " or "Direct Delivery" - allow access
             return
         
-        # Determine which set of allowed warehouses to check
-        if warehouse_type == 'source':
-            allowed_warehouses = self._get_allowed_source_warehouses()
-        else:  # target
-            allowed_warehouses = self._get_allowed_target_warehouses()
-        
-        # Check if warehouse is allowed
-        if warehouse not in allowed_warehouses:
-            # Get warehouse details for better error message
-            wh_details = frappe.db.get_value("Warehouse", warehouse, 
-                ["building", "warehouse_category"], as_dict=True)
+        # Check if warehouse is allowed - looked up per-warehouse (cached), never by
+        # scanning/precomputing the full warehouse table.
+        if not self._is_warehouse_allowed(warehouse, warehouse_type):
+            # Get warehouse details for better error message (already cached above)
+            wh_details = self._get_warehouse_info(warehouse)
             
-            wh_building = wh_details.building if wh_details else "Unknown"
-            wh_category = wh_details.warehouse_category if wh_details else "Regular"
+            wh_building = wh_details.get("building") or "Unknown"
+            wh_category = wh_details.get("warehouse_category") or "Regular"
             
             # Build error message
             row_info = f"Row #{row_idx}: " if row_idx else ""
@@ -212,7 +209,13 @@ class WarehouseAccessValidator:
                     user_building=self.user_building
                 ))
             
-            # General access denied message
+            # General access denied message. The "allowed_list" sample below is fetched
+            # with a single targeted, limited query - only on this (rare) error path -
+            # instead of the old approach of pre-loading every warehouse in the system
+            # up front on every document save just in case an error needed to list a
+            # few examples.
+            allowed_list = self._get_sample_allowed_warehouses(warehouse_type)
+
             frappe.throw(_(
                 "{row_info}You do not have access to use warehouse <b>{warehouse}</b> as {warehouse_type}.<br>"
                 "Warehouse Building: <b>{wh_building}</b><br>"
@@ -227,21 +230,45 @@ class WarehouseAccessValidator:
                 wh_category=wh_category or "Regular",
                 user_building=self.user_building,
                 action="source stock" if warehouse_type == 'source' else "send stock to",
-                allowed_list=", ".join(sorted(list(allowed_warehouses)[:5])) + 
-                    (f" and {len(allowed_warehouses) - 5} more" if len(allowed_warehouses) > 5 else "")
+                allowed_list=allowed_list
             ))
+
+    def _get_sample_allowed_warehouses(self, warehouse_type, limit=5):
+        """Build a short 'e.g. these warehouses' sample string for the error message,
+        via one small, indexed, limited query - not by scanning the whole table.
+        Only ever called right before frappe.throw(), i.e. on the rare invalid-save
+        path, so its cost never affects normal saves."""
+        or_filters = [["building", "=", self.user_building]]
+        or_filters.append(["warehouse_category", "=", "Subcontractor"])
+        if warehouse_type == "target":
+            or_filters.append(["warehouse_category", "=", "In Transit"])
+
+        matches = frappe.get_all(
+            "Warehouse",
+            fields=["name"],
+            filters={"disabled": 0},
+            or_filters=or_filters,
+            order_by="name",
+            limit_page_length=limit + 1,
+        )
+        names = sorted(w.name for w in matches[:limit])
+        if len(matches) > limit:
+            # We only fetched limit+1 rows, so we don't know the true total count -
+            # get it with a cheap COUNT(*) using the same filters instead of another
+            # full fetch.
+            total = frappe.db.count(
+                "Warehouse",
+                filters={"disabled": 0},
+                or_filters=or_filters,
+            )
+            return ", ".join(names) + f" and {max(total - limit, 0)} more"
+        return ", ".join(names)
     
     def _get_warehouse_category(self, warehouse):
-        """Get warehouse_category for a warehouse, with per-instance caching."""
-        if not hasattr(self, '_warehouse_category_cache'):
-            self._warehouse_category_cache = {}
-
-        if warehouse not in self._warehouse_category_cache:
-            self._warehouse_category_cache[warehouse] = frappe.db.get_value(
-                "Warehouse", warehouse, "warehouse_category"
-            )
-
-        return self._warehouse_category_cache[warehouse]
+        """Get warehouse_category for a warehouse. Backed by the same per-warehouse
+        cache as _get_warehouse_info(), so looking up category and building for the
+        same warehouse only ever costs one query."""
+        return self._get_warehouse_info(warehouse).get("warehouse_category")
 
     def _validate_no_in_transit_to_in_transit(self, source_warehouse, target_warehouse, row_idx):
         """
