@@ -64,6 +64,15 @@ doc_events = {
     "Material Request": {
         "before_submit": "warehouse_control.controllers.warehouse_validator.validate_warehouse_access",
         "before_save": "warehouse_control.controllers.warehouse_validator.validate_warehouse_access"
+    },
+    "Warehouse": {
+        # Keeps the cached warehouse list (see _get_all_active_warehouses in
+        # warehouse_validator.py) in sync immediately when a warehouse is
+        # created, edited (building/category/disabled), or deleted — instead
+        # of relying solely on the cache's TTL expiry.
+        "after_insert": "warehouse_control.controllers.warehouse_validator.clear_warehouse_cache",
+        "on_update": "warehouse_control.controllers.warehouse_validator.clear_warehouse_cache",
+        "on_trash": "warehouse_control.controllers.warehouse_validator.clear_warehouse_cache"
     }
 }
 
