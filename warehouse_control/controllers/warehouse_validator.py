@@ -50,7 +50,17 @@ def clear_warehouse_cache(doc=None, method=None):
     disabling, renaming a building on, or deleting a warehouse is reflected
     immediately for the next save/submit, rather than waiting up to
     _WAREHOUSE_CACHE_TTL_SECONDS for the cache to expire on its own.
+
+    The doc_events run before the Warehouse save is committed. If another
+    user saves a document in that gap, the list is rebuilt from the old,
+    still-committed data and stays stale for the full TTL, so it has to be
+    cleared again once the commit has gone through.
     """
+    _delete_warehouse_cache()
+    frappe.db.after_commit.add(_delete_warehouse_cache)
+
+
+def _delete_warehouse_cache():
     frappe.cache().delete_value(_WAREHOUSE_CACHE_KEY)
 
 
